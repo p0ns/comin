@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/nlewo/comin/internal/broker"
-	"github.com/nlewo/comin/internal/protobuf"
+	"github.com/nlewo/comin/pkg/protobuf"
 	"github.com/stretchr/testify/require"
 )
 

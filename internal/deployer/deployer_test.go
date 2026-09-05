@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/nlewo/comin/internal/broker"
-	"github.com/nlewo/comin/pkg/protobuf"
 	"github.com/nlewo/comin/internal/store"
+	"github.com/nlewo/comin/pkg/protobuf"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -67,12 +67,12 @@ func TestDeployerSubmit(t *testing.T) {
 	d.Submit(&protobuf.Generation{SelectedCommitId: "commit-1"}, "test", false)
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.True(c, d.IsDeploying())
-		assert.Nil(c, d.GenerationToDeploy)
+		assert.Nil(c, d.State().GenerationToDeploy)
 	}, 5*time.Second, 100*time.Millisecond)
 
 	d.Submit(&protobuf.Generation{SelectedCommitId: "commit-2"}, "test", false)
 	d.Submit(&protobuf.Generation{SelectedCommitId: "commit-3"}, "test", false)
-	assert.NotNil(t, d.GenerationToDeploy)
+	assert.NotNil(t, d.State().GenerationToDeploy)
 
 	// To simulate the end of 2 deployments (commit-1 and commit-3)
 	deployDone <- struct{}{}
@@ -80,7 +80,7 @@ func TestDeployerSubmit(t *testing.T) {
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.False(c, d.IsDeploying())
 		assert.Equal(c, "profile-path", d.Deployment().ProfilePath)
-		assert.Nil(t, d.GenerationToDeploy)
+		assert.Nil(c, d.State().GenerationToDeploy)
 	}, 5*time.Second, 100*time.Millisecond)
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {

@@ -6,15 +6,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/dustin/go-humanize"
-	"github.com/nlewo/comin/pkg/protobuf"
 	"github.com/nlewo/comin/internal/store"
 	"github.com/nlewo/comin/internal/types"
 	"github.com/nlewo/comin/internal/utils"
+	"github.com/nlewo/comin/pkg/protobuf"
 	"github.com/sirupsen/logrus"
-	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -37,10 +36,12 @@ type Deployer struct {
 	GenerationToDeploy *protobuf.Generation
 	// The operation to use for the next deployment
 	Operation string
+	force     bool
 	// Reason is the reason of the next deployment
 	Reason                string
 	generationAvailableCh chan struct{}
 	postDeploymentCommand string
+	getStorepaths         func() (booted, current string)
 
 	isSuspended atomic.Bool
 	resumeCh    chan struct{}
@@ -122,8 +123,12 @@ func New(store *store.Store, deployFunc DeployFunc, previousDeployment *protobuf
 		deployerFunc:          deployFunc,
 		generationAvailableCh: make(chan struct{}, 1),
 		postDeploymentCommand: postDeploymentCommand,
+		getStorepaths:         utils.GetBootedAndCurrentStorepaths,
 
 		resumeCh: make(chan struct{}, 1),
+	}
+	if previousDeployment != nil {
+		previousDeployment = proto.Clone(previousDeployment).(*protobuf.Deployment)
 	}
 	deployer.previousDeployment.Store(previousDeployment)
 	deployer.deployment.Store(previousDeployment)
@@ -161,17 +166,28 @@ func (d *Deployer) Resume() {
 }
 
 func (d *Deployer) IsAlreadyDeployed(generation *protobuf.Generation, operation string) bool {
-	previous := d.previousDeployment.Load()
-	if previous == nil {
-		logrus.Infof("deployer: no previous deployment found for generation %s", generation.Uuid)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// A pending generation can change the system before this candidate runs.
+	return d.GenerationToDeploy == nil && d.isAlreadyDeployed(generation, operation)
+}
+
+// isAlreadyDeployed requires mu. Only the latest completed deployment is
+// evidence: a running or failed activation may have changed the system.
+func (d *Deployer) isAlreadyDeployed(generation *protobuf.Generation, operation string) bool {
+	latest := d.deployment.Load()
+	if d.isDeploying.Load() || generation == nil || generation.OutPath == "" ||
+		latest == nil || latest.Generation == nil || latest.Status != store.StatusToString(store.Done) ||
+		latest.EndedAt == nil || latest.ErrorMsg != "" {
 		return false
 	}
-	if generation.OutPath != previous.Generation.OutPath {
-		logrus.Infof("deployer: out path %s differs from previous out path %s for generation %s", generation.OutPath, previous.Generation.OutPath, generation.Uuid)
+	// Compare the requested operation with what actually completed, not with
+	// OperationSubmitted: an inhibited boot/null is not a switch/test.
+	if generation.OutPath != latest.Generation.OutPath || latest.Operation != operation {
 		return false
 	}
-	if previous.Operation != operation {
-		logrus.Infof("deployer: operation %s differs from previous operation %s for generation %s", operation, previous.Operation, generation.Uuid)
+	_, current := d.getStorepaths()
+	if store.DeploymentOperation(operation, current, generation.OutPath) != operation {
 		return false
 	}
 	logrus.Infof("deployer: skipping deployment of generation %s: out path %s with operation %s has already been deployed", generation.Uuid, generation.OutPath, operation)
@@ -183,17 +199,17 @@ func (d *Deployer) IsAlreadyDeployed(generation *protobuf.Generation, operation 
 // deployment is finished. If this generation is the same than the one
 // of the last deployment, this generation is skipped.
 func (d *Deployer) Submit(generation *protobuf.Generation, operation string, force bool) {
-	forceStr := "false"
-	if force {
-		forceStr = "true"
+	if generation == nil {
+		return
 	}
-	logrus.Infof("deployer: submitting generation %s with operation %s (force: %s)", generation.Uuid, operation, forceStr)
+	logrus.Infof("deployer: submitting generation %s with operation %s (force: %t)", generation.Uuid, operation, force)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if force || !d.IsAlreadyDeployed(generation, operation) {
-		d.GenerationToDeploy = generation
+	if force || d.GenerationToDeploy != nil || !d.isAlreadyDeployed(generation, operation) {
+		d.GenerationToDeploy = proto.Clone(generation).(*protobuf.Generation)
 		d.Operation = operation
+		d.force = force
 		select {
 		case d.generationAvailableCh <- struct{}{}:
 		default:
@@ -207,32 +223,49 @@ func (d *Deployer) Run(ctx context.Context) {
 			var cominNeedRestart bool
 			var profilePath string
 			var err error
-			<-d.generationAvailableCh
+			select {
+			case <-ctx.Done():
+				return
+			case <-d.generationAvailableCh:
+			}
 
 			if d.isSuspended.Load() {
 				d.runnerIsSuspended.Store(true)
-				<-d.resumeCh
+				select {
+				case <-ctx.Done():
+					return
+				case <-d.resumeCh:
+				}
 				d.runnerIsSuspended.Store(false)
 			}
 
 			d.mu.Lock()
-			g := d.GenerationToDeploy
-			operationSubmitted := d.Operation
+			g, operationSubmitted, reason, force := d.GenerationToDeploy, d.Operation, d.Reason, d.force
 			d.GenerationToDeploy = nil
+			d.force = false
+			// Notices are coalesced, and a newer submission can replace the queue.
+			// Recheck after the preceding deployment, but preserve forced requests.
+			if g == nil || (!force && d.isAlreadyDeployed(g, operationSubmitted)) {
+				d.mu.Unlock()
+				continue
+			}
+			d.isDeploying.Store(true)
 			d.mu.Unlock()
 			logrus.Infof("deployer: deploying generation %s with the submitted operation %s", g.Uuid, operationSubmitted)
-			booted, current := utils.GetBootedAndCurrentStorepaths()
-			dpl := d.store.NewDeployment(g, operationSubmitted, d.Reason, booted, current)
+			booted, current := d.getStorepaths()
+			dpl := d.store.NewDeployment(g, operationSubmitted, reason, booted, current)
 			operationComputed := dpl.Operation
 			d.mu.Lock()
-			d.previousDeployment.Swap(d.Deployment())
-			d.deployment.Store(dpl)
-			d.isDeploying.Store(true)
+			d.previousDeployment.Store(d.Deployment())
+			// The store mutates its records. Publish separate, immutable snapshots.
+			d.deployment.Store(proto.Clone(dpl).(*protobuf.Deployment))
 			d.mu.Unlock()
 			if err := d.store.DeploymentStarted(dpl.Uuid, booted, current); err != nil {
 				logrus.Errorf("deployer: could not update the deployment %s in the store", dpl.Uuid)
+				d.isDeploying.Store(false)
 				continue
 			}
+			d.deployment.Store(proto.Clone(dpl).(*protobuf.Deployment))
 			if operationComputed != types.OperationNull {
 				profilePaths := d.store.GetDeploymentProfilePaths()
 				cominNeedRestart, profilePath, err = d.deployerFunc(
@@ -242,12 +275,12 @@ func (d *Deployer) Run(ctx context.Context) {
 					profilePaths,
 				)
 			}
-			deployment := d.Deployment()
-			deployment.EndedAt = timestamppb.New(time.Now().UTC())
 			if err := d.store.DeploymentFinished(dpl.Uuid, err, cominNeedRestart, profilePath, booted, current); err != nil {
 				logrus.Errorf("deployer: could not update the deployment %s in the store", dpl.Uuid)
+				d.isDeploying.Store(false)
 				continue
 			}
+			deployment := proto.Clone(dpl).(*protobuf.Deployment)
 			cmd := d.postDeploymentCommand
 			if cmd != "" {
 				_, err = runPostDeploymentCommand(cmd, deployment)
@@ -256,9 +289,15 @@ func (d *Deployer) Run(ctx context.Context) {
 				}
 			}
 
-			d.isDeploying.Store(false)
+			d.mu.Lock()
 			d.deployment.Store(deployment)
-			d.DeploymentDoneCh <- d.Deployment()
+			d.isDeploying.Store(false)
+			d.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case d.DeploymentDoneCh <- deployment:
+			}
 		}
 	}()
 }

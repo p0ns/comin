@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/nlewo/comin/pkg/protobuf"
 	"github.com/nlewo/comin/internal/types"
+	"github.com/nlewo/comin/pkg/protobuf"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -131,6 +131,14 @@ func loadInhibitors(filepath string) map[string]string {
 		return nil
 	}
 	return inhibitors
+}
+
+// DeploymentOperation reads the current switch inhibitors without creating a record.
+func DeploymentOperation(operationSubmitted, currentStorepath, newStorepath string) string {
+	currentInhibitors := loadInhibitors(path.Join(currentStorepath, "switch-inhibitors"))
+	newInhibitors := loadInhibitors(path.Join(newStorepath, "switch-inhibitors"))
+	operation, _ := computeOperation(operationSubmitted, currentInhibitors, newInhibitors)
+	return operation
 }
 
 func (s *Store) NewDeployment(g *protobuf.Generation, operationSubmitted, reason, bootedStorepath, currentStorepath string) *protobuf.Deployment {
