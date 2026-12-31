@@ -3,9 +3,13 @@ package executor
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const drv_nix_2_33 string = `{
@@ -219,6 +223,92 @@ func TestSwitchToConfiguration(t *testing.T) {
 			t.Logf("switchToConfiguration with %s returned error: %v", tt.systemAttr, err)
 		})
 	}
+}
+
+func writeTestExecutable(t *testing.T, path, script string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(path, []byte(script), 0o755))
+}
+
+func TestSwitchToConfigurationDarwin(t *testing.T) {
+	t.Run("runs activate-user then activate when both exist", func(t *testing.T) {
+		dir := t.TempDir()
+		orderLog := filepath.Join(dir, "order.log")
+
+		writeTestExecutable(t, filepath.Join(dir, "activate-user"), fmt.Sprintf("#!/bin/sh\necho activate-user >> '%s'\n", orderLog))
+		writeTestExecutable(t, filepath.Join(dir, "activate"), fmt.Sprintf("#!/bin/sh\necho activate >> '%s'\n", orderLog))
+
+		err := switchToConfigurationDarwin("switch", dir, false)
+		require.NoError(t, err)
+
+		got, err := os.ReadFile(orderLog)
+		require.NoError(t, err)
+		assert.Equal(t, "activate-user\nactivate\n", string(got))
+	})
+
+	t.Run("runs only activate when activate-user is absent (nix-darwin >= 26.11)", func(t *testing.T) {
+		dir := t.TempDir()
+		orderLog := filepath.Join(dir, "order.log")
+
+		writeTestExecutable(t, filepath.Join(dir, "activate"), fmt.Sprintf("#!/bin/sh\necho activate >> '%s'\n", orderLog))
+
+		err := switchToConfigurationDarwin("switch", dir, false)
+		require.NoError(t, err)
+
+		got, err := os.ReadFile(orderLog)
+		require.NoError(t, err)
+		assert.Equal(t, "activate\n", string(got))
+	})
+
+	t.Run("returns error and skips activate when activate-user fails", func(t *testing.T) {
+		dir := t.TempDir()
+		orderLog := filepath.Join(dir, "order.log")
+
+		writeTestExecutable(t, filepath.Join(dir, "activate-user"), fmt.Sprintf("#!/bin/sh\necho activate-user >> '%s'\nexit 1\n", orderLog))
+		writeTestExecutable(t, filepath.Join(dir, "activate"), fmt.Sprintf("#!/bin/sh\necho activate >> '%s'\n", orderLog))
+
+		err := switchToConfigurationDarwin("switch", dir, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "user activation command")
+
+		got, err := os.ReadFile(orderLog)
+		require.NoError(t, err)
+		assert.Equal(t, "activate-user\n", string(got))
+	})
+
+	t.Run("returns error when activate fails", func(t *testing.T) {
+		dir := t.TempDir()
+
+		writeTestExecutable(t, filepath.Join(dir, "activate"), "#!/bin/sh\nexit 1\n")
+
+		err := switchToConfigurationDarwin("switch", dir, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "system activation command")
+	})
+
+	t.Run("dryRun skips both activate-user and activate", func(t *testing.T) {
+		dir := t.TempDir()
+		orderLog := filepath.Join(dir, "order.log")
+
+		writeTestExecutable(t, filepath.Join(dir, "activate-user"), fmt.Sprintf("#!/bin/sh\necho activate-user >> '%s'\n", orderLog))
+		writeTestExecutable(t, filepath.Join(dir, "activate"), fmt.Sprintf("#!/bin/sh\necho activate >> '%s'\n", orderLog))
+
+		err := switchToConfigurationDarwin("switch", dir, true)
+		require.NoError(t, err)
+
+		_, statErr := os.Stat(orderLog)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("returns error when stat on activate-user fails with non-ENOENT error", func(t *testing.T) {
+		dir := t.TempDir()
+		notADir := filepath.Join(dir, "not-a-dir")
+		require.NoError(t, os.WriteFile(notADir, []byte("file"), 0o644))
+
+		err := switchToConfigurationDarwin("switch", notADir, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to stat user activation command")
+	})
 }
 
 func TestDeployFunctions(t *testing.T) {
