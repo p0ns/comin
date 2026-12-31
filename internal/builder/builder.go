@@ -1,9 +1,10 @@
 // This package is used to evaluate and build the Nix expression
 // describing a system to be deployed.
 //
-// It works asyncronously but evaluation and build are
-// sequentials. When an evaluation is started, it cancels a running
-// evaluation or running build.
+// It works asynchronously. When a new evaluation is started, it cancels
+// any previous evaluation while keeping an active build running until
+// evaluation finishes. If the new evaluation yields the same drvPath as
+// the active build, the active build is preserved instead of restarted.
 
 // The Builder can only manage a single generation. This generation
 // first needs to be evaluated and then built.
@@ -49,16 +50,21 @@ type Builder struct {
 	// To access this generation, you need to query the store.
 	GenerationUuid string
 
+	// Active build tracking, guarded by mu.
+	buildGenerationUuid string
+	buildDrvPath        string
+	buildOutPath        string
+
 	// EvaluationDone is used to be notified a evaluation is finished. Be careful since only a single goroutine can listen it.
 	EvaluationDone chan string
 	// BuildDone is used to be notified a build is finished. Be careful since only a single goroutine can listen it.
 	BuildDone chan string
 
-	evaluator   Exec
-	evaluatorWg *sync.WaitGroup
+	evaluator     *Exec
+	evaluatorDone chan struct{}
 
-	buildator   Exec
-	buildatorWg *sync.WaitGroup
+	buildator     *Exec
+	buildatorDone chan struct{}
 
 	isSuspended bool
 }
@@ -78,8 +84,6 @@ func New(store *store.Store, executor executor.Executor, repositoryPath, reposit
 		buildTimeout:   buildTimeout,
 		EvaluationDone: make(chan string, 1),
 		BuildDone:      make(chan string, 1),
-		evaluatorWg:    &sync.WaitGroup{},
-		buildatorWg:    &sync.WaitGroup{},
 	}
 }
 
@@ -111,35 +115,59 @@ func (b *Builder) IsEvaluating() bool {
 	return b.isEvaluating.Load()
 }
 
+func sendLatest(ch chan string, uuid string) {
+	select {
+	case ch <- uuid:
+	default:
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- uuid:
+		default:
+		}
+	}
+}
+
+func stopExecAndWait(exec *Exec, done chan struct{}) {
+	if exec != nil {
+		exec.Stop()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (b *Builder) clearEvalLocked(evalExec *Exec) {
+	if b.evaluator == evalExec {
+		b.isEvaluating.Store(false)
+		b.evaluator = nil
+		b.evaluatorDone = nil
+	}
+}
+
 func (b *Builder) stopEval() {
-	b.evaluator.Stop()
-	b.evaluatorWg.Wait()
-	b.isEvaluating.Store(false)
-}
-
-// stopBuild stops the build. If a build is actually running, it
-// returns the building generationUUID, otherwise, it returns nil.
-// Because the builder is not locked during the whole stop process, it
-// is possible to return a generationUUID while the build of this
-// generation is finished. This is however not a important issue since
-// the builder will just rebuild the generation.
-func (b *Builder) stopBuild() {
-	b.buildator.Stop()
-	b.buildatorWg.Wait()
-
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.isBuilding.Store(false)
+	evalExec := b.evaluator
+	evalDone := b.evaluatorDone
+	b.mu.Unlock()
+	stopExecAndWait(evalExec, evalDone)
 }
 
-// Stop stops the evaluator and the builder is required and wait until
+func (b *Builder) stopBuild() {
+	b.mu.Lock()
+	buildExec := b.buildator
+	buildDone := b.buildatorDone
+	b.mu.Unlock()
+	stopExecAndWait(buildExec, buildDone)
+}
+
+// Stop stops the evaluator and the builder if running and waits until
 // they have been actually stopped.
 func (b *Builder) Stop() {
 	b.stopEval()
 	b.stopBuild()
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
 }
 
 type Evaluator struct {
@@ -171,26 +199,29 @@ func (r *Buildator) Run(ctx context.Context) (err error) {
 	return r.buildFunc(ctx, r.drvPath)
 }
 
-// Eval evaluates a generation. It cancels current any generation
-// evaluation or build.
+// Eval evaluates a generation. It cancels any running evaluation while
+// keeping an active build running until the evaluation finishes.
+//
+// If the evaluation produces the exact same drvPath as the active build,
+// the active build is kept running and associated with the new generation.
+// Otherwise, any obsolete active build is stopped before proceeding.
 //
 // At the end of the evaluation, if the storepath is already in the
-// Nix store, it then consider the build is done. In this case, it
-// doesn't notify for the end of the evaluation but for the end of the
-// build.
+// Nix store, it considers the build done and notifies BuildDone instead
+// of EvaluationDone.
 func (b *Builder) Eval(ctx context.Context, rs *protobuf.RepositoryStatus) error {
-	// This is to prempt the builder since we don't need to allow
-	// several evaluation in parallel
-	b.Stop()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.isEvaluating.Store(true)
+	// Preempt only any previous evaluation; preserve an active build
+	// until we know whether the new commit evaluates to a different drvPath.
+	b.stopEval()
 
+	b.mu.Lock()
 	g := b.store.NewGeneration(b.hostname, b.repositoryPath, b.repositoryDir, b.systemAttr, rs)
 	if err := b.store.GenerationEvalStarted(g.Uuid); err != nil {
+		b.mu.Unlock()
 		return err
 	}
 	b.GenerationUuid = g.Uuid
+	b.isEvaluating.Store(true)
 
 	evaluator := &Evaluator{
 		hostname:        b.hostname,
@@ -202,61 +233,114 @@ func (b *Builder) Eval(ctx context.Context, rs *protobuf.RepositoryStatus) error
 		commitId: g.SelectedCommitId,
 		evalFunc: b.executor.Eval,
 	}
-	b.evaluator = NewExec(evaluator, b.evalTimeout)
-
-	// This is to wait until the evaluator is stopped
-	b.evaluatorWg.Add(1)
-	b.evaluator.Start(ctx)
+	exec := NewExec(evaluator, b.evalTimeout)
+	evalExec := &exec
+	evalDone := make(chan struct{})
+	b.evaluator = evalExec
+	b.evaluatorDone = evalDone
+	evalExec.Start(ctx)
+	b.mu.Unlock()
 
 	go func() {
-		defer b.evaluatorWg.Done()
-		b.evaluator.Wait()
+		defer close(evalDone)
+		evalExec.Wait()
+		evalErr := evalExec.getErr()
+
 		b.mu.Lock()
-		defer b.mu.Unlock()
 		if err := b.store.GenerationEvalFinished(
 			g.Uuid,
 			evaluator.drvPath,
 			evaluator.outPath,
 			evaluator.machineId,
-			b.evaluator.getErr(),
+			evalErr,
 		); err != nil {
 			logrus.Errorf("builder: %s", err)
 		}
 
-		b.isEvaluating.Store(false)
-		if b.executor.IsStorePathExist(evaluator.outPath) {
+		// If this evaluation was explicitly stopped (by a newer Eval or Stop),
+		// do not disturb an active build or emit stale notifications.
+		if evalExec.wasStopped() {
+			b.clearEvalLocked(evalExec)
+			b.mu.Unlock()
+			return
+		}
+
+		// If an active build is still running for the exact same drvPath, keep it
+		// running and re-associate it with this newest evaluated generation.
+		if evalErr == nil && evaluator.drvPath != "" && b.isBuilding.Load() && b.buildDrvPath == evaluator.drvPath {
+			logrus.Infof("builder: generation %s evaluated to active build drvPath %s, keeping active build running", g.Uuid, evaluator.drvPath)
+			if err := b.store.GenerationBuildStart(g.Uuid, BuildReasonNeedBuild); err != nil {
+				logrus.Errorf("builder: %s", err)
+			}
+			b.buildGenerationUuid = g.Uuid
+			b.buildOutPath = evaluator.outPath
+			b.clearEvalLocked(evalExec)
+			b.mu.Unlock()
+			return
+		}
+
+		// If the store path already exists (e.g. active build completed mid-eval
+		// or commit reverted to an existing store path), stop any obsolete build
+		// for a different drvPath and mark this generation built.
+		if evalErr == nil && b.executor.IsStorePathExist(evaluator.outPath) {
+			if b.isBuilding.Load() {
+				buildExec := b.buildator
+				buildDone := b.buildatorDone
+				b.mu.Unlock()
+				stopExecAndWait(buildExec, buildDone)
+				b.mu.Lock()
+				if evalExec.wasStopped() {
+					b.clearEvalLocked(evalExec)
+					b.mu.Unlock()
+					return
+				}
+			}
 			if err := b.store.GenerationBuildStart(g.Uuid, BuildReasonAlreadyBuilt); err != nil {
 				logrus.Errorf("builder: %s", err)
 			}
 			if err := b.store.GenerationBuildFinished(g.Uuid, nil); err != nil {
 				logrus.Errorf("builder: %s", err)
 			}
-			select {
-			case b.BuildDone <- g.Uuid:
-			default:
-			}
+			sendLatest(b.BuildDone, g.Uuid)
+			b.clearEvalLocked(evalExec)
+			b.mu.Unlock()
+			return
+		}
 
-		} else {
-			select {
-			case b.EvaluationDone <- g.Uuid:
-			default:
+		// Evaluation produced a different drvPath or failed evaluation:
+		// stop any obsolete running build only now.
+		if b.isBuilding.Load() {
+			buildExec := b.buildator
+			buildDone := b.buildatorDone
+			b.mu.Unlock()
+			stopExecAndWait(buildExec, buildDone)
+			b.mu.Lock()
+			if evalExec.wasStopped() {
+				b.clearEvalLocked(evalExec)
+				b.mu.Unlock()
+				return
 			}
 		}
+
+		sendLatest(b.EvaluationDone, g.Uuid)
+		b.clearEvalLocked(evalExec)
+		b.mu.Unlock()
 	}()
 	return nil
 }
 
 // Suspend only suspends the build. If an evaluation is running, it won't be stopped.
 func (b *Builder) Suspend() error {
+	b.mu.Lock()
 	if b.isSuspended {
+		b.mu.Unlock()
 		return fmt.Errorf("the builder is already suspended")
 	}
+	b.isSuspended = true
+	b.mu.Unlock()
+
 	b.stopBuild()
 	logrus.Infof("builder: builder is suspended")
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.isSuspended = true
 	return nil
 }
 
@@ -330,30 +414,43 @@ func (b *Builder) build(ctx context.Context, generationUuid string) error {
 		return err
 	}
 	b.isBuilding.Store(true)
+	b.buildGenerationUuid = generationUuid
+	b.buildDrvPath = generation.DrvPath
+	b.buildOutPath = generation.OutPath
 	buildator := &Buildator{
 		drvPath:   generation.DrvPath,
 		buildFunc: b.executor.Build,
 	}
-	b.buildator = NewExec(buildator, b.buildTimeout)
-
-	// This is to wait until the evaluator is stopped
-	b.buildatorWg.Add(1)
-	b.buildator.Start(ctx)
+	exec := NewExec(buildator, b.buildTimeout)
+	buildExec := &exec
+	buildDone := make(chan struct{})
+	b.buildator = buildExec
+	b.buildatorDone = buildDone
+	buildExec.Start(ctx)
 
 	go func() {
-		defer b.buildatorWg.Done()
-		b.buildator.Wait()
+		defer close(buildDone)
+		buildExec.Wait()
+		buildErr := buildExec.getErr()
+
 		b.mu.Lock()
-		defer b.mu.Unlock()
-		err := b.store.GenerationBuildFinished(generationUuid, b.buildator.getErr())
-		if err != nil {
+		targetUuid := b.buildGenerationUuid
+		if targetUuid == "" {
+			targetUuid = generationUuid
+		}
+		if b.buildator == buildExec {
+			b.isBuilding.Store(false)
+			b.buildGenerationUuid = ""
+			b.buildDrvPath = ""
+			b.buildOutPath = ""
+			b.buildator = nil
+			b.buildatorDone = nil
+		}
+		if err := b.store.GenerationBuildFinished(targetUuid, buildErr); err != nil {
 			logrus.Error(err)
 		}
-		b.isBuilding.Store(false)
-		select {
-		case b.BuildDone <- generationUuid:
-		default:
-		}
+		sendLatest(b.BuildDone, targetUuid)
+		b.mu.Unlock()
 	}()
 	return nil
 }

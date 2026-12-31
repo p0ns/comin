@@ -92,7 +92,7 @@ func StringToBuildStatus(statusStr string) BuildStatus {
 }
 
 func (s *Store) NewGeneration(hostname, repositoryPath, repositoryDir, systemAttr string, rs *protobuf.RepositoryStatus) (g protobuf.Generation) {
-	g = protobuf.Generation{
+	gen := &protobuf.Generation{
 		Uuid:                    uuid.New().String(),
 		RepositoryPath:          repositoryPath,
 		RepositorySubdir:        repositoryDir,
@@ -109,8 +109,10 @@ func (s *Store) NewGeneration(hostname, repositoryPath, repositoryDir, systemAtt
 		EvalStatus:              EvalInit.String(),
 		BuildStatus:             BuildInit.String(),
 	}
-	s.data.Generations = append(s.data.Generations, &g)
-	return
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Generations = append(s.data.Generations, gen)
+	return *(proto.CloneOf(gen))
 }
 
 func GenerationShow(g *protobuf.Generation) {
@@ -180,7 +182,7 @@ func (s *Store) GenerationEvalStarted(uuid string) error {
 
 	s.lastEvalStarted = g
 	s.generationsGC()
-	e := &protobuf.Event_EvalStarted{Generation: g}
+	e := &protobuf.Event_EvalStarted{Generation: proto.CloneOf(g)}
 	s.broker.Publish(&protobuf.Event{Type: &protobuf.Event_EvalStartedType{EvalStartedType: e}, CreatedAt: timestamppb.New(time.Now().UTC())})
 	return nil
 }
@@ -204,7 +206,7 @@ func (s *Store) GenerationEvalFinished(uuid string, drvPath, outPath, machineId 
 	g.EvalEndedAt = timestamppb.New(time.Now().UTC())
 	s.lastEvalFinished = g
 	s.generationsGC()
-	e := &protobuf.Event_EvalFinished{Generation: g}
+	e := &protobuf.Event_EvalFinished{Generation: proto.CloneOf(g)}
 	s.broker.Publish(&protobuf.Event{Type: &protobuf.Event_EvalFinishedType{EvalFinishedType: e}, CreatedAt: timestamppb.New(time.Now().UTC())})
 	return nil
 }
@@ -221,7 +223,7 @@ func (s *Store) GenerationBuildStart(uuid, reason string) error {
 	g.BuildReason = reason
 	s.lastBuildStarted = g
 	s.generationsGC()
-	e := &protobuf.Event_BuildStarted{Generation: g}
+	e := &protobuf.Event_BuildStarted{Generation: proto.CloneOf(g)}
 	s.broker.Publish(&protobuf.Event{Type: &protobuf.Event_BuildStartedType{BuildStartedType: e}, CreatedAt: timestamppb.New(time.Now().UTC())})
 	return nil
 }
@@ -254,7 +256,7 @@ func (s *Store) GenerationBuildFinished(uuid string, buildErr error) error {
 	}
 	s.lastBuildFinished = g
 	s.generationsGC()
-	e := &protobuf.Event_BuildFinished{Generation: g}
+	e := &protobuf.Event_BuildFinished{Generation: proto.CloneOf(g)}
 	s.broker.Publish(&protobuf.Event{Type: &protobuf.Event_BuildFinishedType{BuildFinishedType: e}, CreatedAt: timestamppb.New(time.Now().UTC())})
 	return nil
 }
