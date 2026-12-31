@@ -17,6 +17,7 @@ type Exec struct {
 	runnable Runnable
 	started  atomic.Bool
 	finished atomic.Bool
+	stopped  atomic.Bool
 	done     chan struct{}
 	// err is used to know if the context has been cancelled,
 	// timeouted or if the runnable ends with an error
@@ -42,6 +43,7 @@ func (e *Exec) Start(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, e.timeout)
 
 	go func() {
+		defer close(e.done)
 		defer e.cancelFunc()
 		defer cancel()
 		err := e.runnable.Run(ctx)
@@ -52,17 +54,13 @@ func (e *Exec) Start(ctx context.Context) {
 		} else {
 			e.err = err
 		}
-		e.started.Store(false)
 		e.finished.Store(true)
-		select {
-		case e.done <- struct{}{}:
-		default:
-		}
+		e.started.Store(false)
 	}()
 }
 
 func (e *Exec) Wait() {
-	if e.started.Load() {
+	if e.started.Load() || e.finished.Load() {
 		<-e.done
 	}
 }
@@ -70,9 +68,14 @@ func (e *Exec) Wait() {
 func (e *Exec) Stop() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.started.Load() {
+	e.stopped.Store(true)
+	if e.cancelFunc != nil && e.started.Load() {
 		e.cancelFunc()
 	}
+}
+
+func (e *Exec) wasStopped() bool {
+	return e.stopped.Load()
 }
 
 // getErr returns the execution error in a thread-safe way
