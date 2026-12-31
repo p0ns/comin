@@ -263,12 +263,18 @@ func switchToConfigurationDarwin(operation string, outPath string, dryRun bool) 
 		return nil
 	}
 
-	logrus.Infof("nix: activating user environment: '%s'", activateUserExe)
-	userCmd := exec.Command(activateUserExe)
-	userCmd.Stdout = os.Stdout
-	userCmd.Stderr = os.Stderr
-	if err := userCmd.Run(); err != nil {
-		return fmt.Errorf("user activation command %s fails with %s", activateUserExe, err)
+	if _, err := os.Stat(activateUserExe); err == nil {
+		logrus.Infof("nix: activating user environment: '%s'", activateUserExe)
+		userCmd := exec.Command(activateUserExe)
+		userCmd.Stdout = os.Stdout
+		userCmd.Stderr = os.Stderr
+		if err := userCmd.Run(); err != nil {
+			return fmt.Errorf("user activation command %s fails with %s", activateUserExe, err)
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		logrus.Infof("nix: skipping user activation: '%s' does not exist (nix-darwin >= 26.11 runs all activation in activate)", activateUserExe)
+	} else {
+		return fmt.Errorf("failed to stat user activation command %s: %w", activateUserExe, err)
 	}
 
 	logrus.Infof("nix: activating system environment: '%s'", activateExe)
